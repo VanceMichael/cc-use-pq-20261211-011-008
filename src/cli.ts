@@ -1,8 +1,13 @@
-import { lstat, readFile, writeFile } from "node:fs/promises";
+import { lstat, readFile, writeFile, mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { inspect, issue, verify } from "./evidence/package.js";
 import { loadReceipt, loadVolumes, saveReceipt } from "./evidence/files.js";
 import { examine } from "./evidence/examine.js";
 import { open, pack, type Transfer } from "./evidence/transfer.js";
+import {
+  MAX_STAGE_BYTES, acceptChunk, parseManifest, planStaging,
+  rebuildSession, reviveSession, stageProgress, startSession, type StageChunk,
+} from "./evidence/staging.js";
 import { capture, parseCatalog, triage } from "./trials/register.js";
 import { quality } from "./trials/quality.js";
 import { compare } from "./trials/compare.js";
@@ -104,6 +109,74 @@ async function exportCommand(args: string[]): Promise<void> {
   process.stderr.write(JSON.stringify({ rows: result.rowCount, omitted: result.omitted }) + "\n");
 }
 
+async function stageCommand(args: string[]): Promise<void> {
+  const mode = args[0];
+  if (mode === "stage-send") {
+    const [, manifest, runText, outDir, cap] = args;
+    exact(args, 5);
+    const capacity = number(cap, "capacity", MAX_STAGE_BYTES);
+    if (capacity < 512) throw new Error("invalid staging capacity");
+    const plan = planStaging(await loadVolumes(manifest), number(runText, "run"), capacity);
+    await mkdir(outDir, { recursive: true });
+    const files: string[] = [];
+    const write = async (name: string, value: unknown) => {
+      const path = join(outDir, name);
+      await writeFile(path, JSON.stringify(value), { flag: "wx" });
+      files.push(path);
+    };
+    await write("manifest.json", plan.manifest);
+    for (const chunk of plan.chunks) await write("chunk-" + chunk.index + ".json", chunk);
+    output({
+      manifest: join(outDir, "manifest.json"),
+      chunks: plan.chunks.length,
+      chunkFiles: files.slice(1),
+      largestBytes: Math.max(...plan.chunks.map(chunk => Buffer.byteLength(JSON.stringify(chunk)))),
+      capBytes: capacity,
+    });
+    return;
+  }
+  if (mode === "stage-take") {
+    exact(args, 3);
+    const sessionFile = args[1]!;
+    const payload = args[2]!;
+    const stat = await lstat(sessionFile).catch(() => undefined);
+    const message = await data(payload, MAX_STAGE_BYTES + 4096);
+    if (!stat?.isFile()) {
+      // 第一轮转交清单，建立续收会话并落盘，尚未确认任何数据帧。
+      const opened = parseManifest(message);
+      const session = startSession(opened);
+      await writeFile(sessionFile, JSON.stringify(session));
+      output({ accepted: true, duplicate: false, bootstrap: true, complete: false, label: null });
+      return;
+    }
+    const session = reviveSession(await data(sessionFile, 8 * 1024 * 1024));
+    const result = acceptChunk(session, message as StageChunk);
+    await writeFile(sessionFile, JSON.stringify(session));
+    output(result);
+    if (!result.accepted) process.exitCode = 1;
+    return;
+  }
+  if (mode === "stage-progress") {
+    if (args.length !== 2 && args.length !== 3) throw new Error("wrong argument count");
+    const sessionFile = args[1]!;
+    const priorPath = args[2];
+    const session = reviveSession(await data(sessionFile, 8 * 1024 * 1024));
+    const prior = priorPath && await lstat(priorPath).then(stat => stat.isFile()).catch(() => false)
+      ? await loadReceipt(priorPath)
+      : undefined;
+    const progress = stageProgress(session, prior);
+    output(progress);
+    if (session.complete) {
+      const rebuilt = rebuildSession(session);
+      const check = verify(rebuilt, session.envelope);
+      if (!check.verified) throw new Error("completed session fails replay: " + check.problem);
+      process.stderr.write(JSON.stringify({ replay: check }) + "\n");
+    }
+    return;
+  }
+  throw new Error("expected stage-send, stage-take or stage-progress");
+}
+
 async function main(args: string[]): Promise<void> {
   const [command, manifest, primary, target] = args;
   switch (command) {
@@ -115,6 +188,8 @@ async function main(args: string[]): Promise<void> {
       return catalogCommand(args);
     case "pack": case "unpack":
       return transferCommand(args);
+    case "stage-send": case "stage-take": case "stage-progress":
+      return stageCommand(args);
     case "export":
       return exportCommand(args);
     case "convert": {
@@ -160,7 +235,7 @@ async function main(args: string[]): Promise<void> {
       return;
     }
     default:
-      throw new Error("expected preview, quality, issue, verify, trace, compare, register, triage, export, pack, unpack, convert or overlap");
+      throw new Error("expected preview, quality, issue, verify, trace, compare, register, triage, export, pack, unpack, convert, overlap, stage-send, stage-take or stage-progress");
   }
 }
 

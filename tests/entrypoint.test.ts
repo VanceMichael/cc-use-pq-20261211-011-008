@@ -86,3 +86,65 @@ test("CLI runs custody triage before transfer and independently reopens it", asy
   const opened = await cli("unpack", file("transfer.json"));
   assert.deepEqual(JSON.parse(opened.stdout), { present: ["Tape"], unavailable: [], damaged: [], verified: true });
 });
+
+test("CLI resumes a staged transfer across rounds under the 24 KiB per-round limit", async t => {
+  const { file, cli } = await workspace(t);
+  // 签发一份此前已确认的凭据，供进度查询对照前次范围。
+  const prior = await cli("issue", file("manifest.json"), String(run), file("prior.json"));
+  assert.ok(JSON.parse(prior.stdout).fingerprint);
+  // 发送端按 700 字节一轮规划，迫使每轮只携带少量帧。
+  const sent = await cli("stage-send", file("manifest.json"), String(run), file("outbox"), "700");
+  const plan = JSON.parse(sent.stdout);
+  assert.equal(plan.capBytes, 700);
+  assert.ok(plan.chunks >= 3);
+  assert.ok(plan.largestBytes <= 700);
+  // 第一轮：清单建立会话。
+  const boot = await cli("stage-take", file("session.json"), file("outbox/manifest.json"));
+  assert.deepEqual(JSON.parse(boot.stdout), { accepted: true, duplicate: false, bootstrap: true, complete: false, label: null });
+  // 数据轮次：先交除中间一片之外的全部帧（乱序交付）。
+  const gap = Math.floor(plan.chunks / 2);
+  for (let index = plan.chunks; index >= 1; index--) {
+    if (index === gap + 1) continue;
+    const ack = await cli("stage-take", file("session.json"), file(`outbox/chunk-${index}.json`));
+    const body = JSON.parse(ack.stdout);
+    assert.equal(body.accepted, true);
+    assert.equal(body.complete, false);
+  }
+  const mid = JSON.parse((await cli("stage-progress", file("session.json"), file("prior.json"))).stdout);
+  assert.equal(mid.complete, false);
+  assert.ok(mid.missingSegments[0].missingFrames.length > 0);
+  assert.ok(mid.zones.every((zone: { pending: unknown[] }) => Array.isArray(zone.pending)));
+  // 重复交付同一分片：幂等，不改变已确认结果。
+  const repeat = await cli("stage-take", file("session.json"), file(`outbox/chunk-1.json`));
+  assert.equal(JSON.parse(repeat.stdout).duplicate, true);
+  // 补交缺口片，会话闭合，并在 stderr 复算原凭据成功。
+  const closing = await cli("stage-take", file("session.json"), file(`outbox/chunk-${gap + 1}.json`));
+  assert.equal(JSON.parse(closing.stdout).complete, true);
+  const done = await cli("stage-progress", file("session.json"), file("prior.json"));
+  const finalProgress = JSON.parse(done.stdout);
+  assert.equal(finalProgress.complete, true);
+  assert.deepEqual(finalProgress.missingSegments, []);
+  assert.match(done.stderr, /"verified":true/);
+});
+
+test("CLI staging rejects an oversized round and a chunk from another session", async t => {
+  const { file, cli } = await workspace(t);
+  await cli("stage-send", file("manifest.json"), String(run), file("outbox"), "700");
+  await cli("stage-take", file("session.json"), file("outbox/manifest.json"));
+  await assert.rejects(cli("stage-send", file("manifest.json"), String(run), file("outbox2"), "256"), /capacity/);
+  // 另一个测次会话的分片：清单摘要不同，必须在入账前被隔离。
+  const otherRows = records().map(row =>
+    row.kind === "sample" && row.at === 10 ? { ...row, reading: (row.reading ?? 0) + 7 } : row);
+  const otherTape = volume("Other", otherRows);
+  await writeFile(file("other.bin"), otherTape.bytes);
+  await writeFile(file("other-manifest.json"), JSON.stringify([{ label: otherTape.label, file: "other.bin" }]));
+  const foreign = await cli("stage-send", file("other-manifest.json"), String(run), file("other"), "900");
+  const otherPlan = JSON.parse(foreign.stdout);
+  await assert.rejects(
+    cli("stage-take", file("session.json"), otherPlan.chunkFiles[0]),
+    (err: unknown) => {
+      const detail = err as { message: string; stdout?: string; stderr?: string };
+      return /another staging session/.test(detail.stdout ?? detail.stderr ?? detail.message);
+    },
+  );
+});
