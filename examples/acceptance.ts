@@ -1,0 +1,22 @@
+import assert from "node:assert/strict";
+import { examine } from "../src/evidence/examine.js";
+import { inspect, issue, verify } from "../src/evidence/package.js";
+import { writeRecord } from "../src/wire/records.js";
+import { records, run, volume } from "../tests/sample.js";
+
+const rows = records();
+const full = volume("SpanEast", rows);
+const damaged = rows.map((row, i) => writeRecord(row, i + 1));
+damaged[10][19] ^= 0x80;
+const recovered = { label: full.label, bytes: Buffer.concat(damaged) };
+const original = inspect([full], run);
+const partial = inspect([recovered], run);
+assert.deepEqual(original.report.zones[0].windows.map(w => [w.from, w.to]), [[10, 22]]);
+assert.deepEqual(partial.report.zones[0].windows.map(w => [w.from, w.to]), [[10, 14], [18, 22]]);
+assert.deepEqual(partial.report.zones[1].windows.map(w => [w.from, w.to]), [[10, 22]]);
+assert.equal(partial.diagnostics[0].rejectedCandidates, 1);
+const receipt = issue([recovered], run);
+assert.deepEqual(verify([recovered], receipt), { verified: true });
+assert.equal(verify([full], receipt).verified, false);
+assert.equal(examine([recovered], receipt, 5, 14).covered, false);
+console.log(JSON.stringify({ badCandidates: partial.diagnostics[0].rejectedCandidates, receipt: receipt.fingerprint, windows: partial.report.zones.map(zone => ({ zone: zone.zone, windows: zone.windows.map(w => [w.from, w.to]) })) }));
